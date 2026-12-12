@@ -1,4 +1,5 @@
 /.claude
 /.idea
+/.terraform-validate/
 /.terraform/
 /target
