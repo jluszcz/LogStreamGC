@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use aws_sdk_cloudwatchlogs::Client;
+use aws_sdk_cloudwatchlogs::operation::delete_log_stream::DeleteLogStreamError;
 use aws_sdk_cloudwatchlogs::types::{LogGroup, LogStream};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use futures::stream::{self, FuturesUnordered, StreamExt};
@@ -144,6 +145,10 @@ fn last_activity_date(log_stream: &LogStream) -> Result<NaiveDate> {
     Ok(parse_timestamp(timestamp)?.date_naive())
 }
 
+fn is_already_deleted(err: &DeleteLogStreamError) -> bool {
+    err.is_resource_not_found_exception()
+}
+
 async fn gc_log_stream(
     ctx: &GcContext,
     keep_from_date: &NaiveDate,
@@ -170,16 +175,26 @@ async fn gc_log_stream(
 
         if !ctx.dry_run {
             let _permit = ctx.delete_semaphore.acquire().await?;
-            ctx.client
+            let result = ctx
+                .client
                 .delete_log_stream()
                 .log_group_name(log_group_name)
                 .log_stream_name(log_stream_name)
                 .send()
-                .await
-                .with_context(|| {
-                    format!("Failed to delete log stream: {log_group_name}/{log_stream_name}")
-                })?;
-            debug!("Deleted {log_group_name}/{log_stream_name}");
+                .await;
+            match result {
+                Ok(_) => debug!("Deleted {log_group_name}/{log_stream_name}"),
+                // EventBridge delivers at least once, so two runs can race over the same
+                // streams. A stream that is already gone is the outcome we wanted.
+                Err(e) if e.as_service_error().is_some_and(is_already_deleted) => {
+                    debug!("Not found (already deleted) {log_group_name}/{log_stream_name}")
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("Failed to delete log stream: {log_group_name}/{log_stream_name}")
+                    });
+                }
+            }
         }
     } else {
         debug!(
@@ -290,7 +305,7 @@ async fn gc_log_group(ctx: Arc<GcContext>, log_group: LogGroup) -> Result<()> {
 
     if let Some(first_error) = first_error {
         return Err(anyhow!(
-            "Failed to process {error_ct} log streams in {log_group_name}: {first_error}"
+            "Failed to process {error_ct} log streams in {log_group_name}: {first_error:#}"
         ));
     }
 
@@ -376,7 +391,7 @@ pub async fn gc_log_streams(
 
                     if let Err(e) = gc_log_group(Arc::clone(&ctx), log_group).await {
                         ctx.failed_groups.fetch_add(1, Ordering::Relaxed);
-                        warn!("Failed to process log group {log_group_name}: {e}");
+                        warn!("Failed to process log group {log_group_name}: {e:#}");
                     }
 
                     unprocessed_groups.fetch_sub(1, Ordering::Relaxed);
@@ -451,6 +466,22 @@ mod tests {
             builder = builder.last_event_timestamp(e);
         }
         builder.build()
+    }
+
+    #[test]
+    fn test_is_already_deleted_for_missing_stream() {
+        let err = DeleteLogStreamError::ResourceNotFoundException(
+            aws_sdk_cloudwatchlogs::types::error::ResourceNotFoundException::builder().build(),
+        );
+        assert!(is_already_deleted(&err));
+    }
+
+    #[test]
+    fn test_is_already_deleted_for_other_errors() {
+        let err = DeleteLogStreamError::OperationAbortedException(
+            aws_sdk_cloudwatchlogs::types::error::OperationAbortedException::builder().build(),
+        );
+        assert!(!is_already_deleted(&err));
     }
 
     /// 2024-01-01T00:00:00Z
