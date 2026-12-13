@@ -54,7 +54,7 @@ resource "aws_iam_role_policy_attachment" "logs" {
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.0.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.2.0"
 
   name              = "log-stream-gc"
   description       = "Clean up older log streams"
