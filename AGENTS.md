@@ -33,3 +33,8 @@ The Terraform check is deliberately absent from `on.push.paths`. That filter gat
 
 Terraform uses per-region workspaces. Source the matching env script (`. env-<region>`) to set the region and select
 the workspace before running `terraform`.
+
+The function, its execution role and log group, its errors alarm (one per region) and the GitHub deploy role come from the
+[`lambda-utils`](https://github.com/jluszcz/lambda-utils) Terraform module; only this function's own policies and
+triggers are declared here. The deploy role trusts `refs/heads/main` only, so a workflow on any other branch cannot
+assume it. The alarm mails the account's `alarms` SNS topic, which lives in the AmazonWebServices repo.
