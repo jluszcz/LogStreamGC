@@ -1,8 +1,21 @@
 terraform {
+  # 1.11 is the floor for lambda-utils, which uses write-only arguments.
+  required_version = ">= 1.11"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.37"
+    }
+  }
+
   backend "s3" {
     bucket = "jluszcz-tf-state"
     key    = "log-stream-gc"
     region = "us-east-2"
+
+    # S3-native locking; no DynamoDB table required.
+    use_lockfile = true
   }
 }
 
@@ -54,7 +67,7 @@ resource "aws_iam_role_policy_attachment" "logs" {
 }
 
 module "lambda" {
-  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.2.0"
+  source = "git::https://github.com/jluszcz/lambda-utils.git?ref=v1.3.0"
 
   name              = "log-stream-gc"
   description       = "Clean up older log streams"
