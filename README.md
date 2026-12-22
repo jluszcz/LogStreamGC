@@ -32,7 +32,7 @@ log-stream-gc [OPTIONS] --region <REGION>
 |---|---|---|---|
 | `--region <REGION>` | `-r` | *(required)* | AWS region to run garbage collection in. Also reads `AWS_REGION`. |
 | `--dryrun` | `-d` | `false` | Log what would be deleted without actually deleting anything. |
-| `--concurrency <NUM>` | `-c` | `10` | Maximum number of concurrent log stream deletions across all log groups. |
+| `--concurrency <NUM>` | `-c` | `10` | Maximum number of concurrent log stream deletions across all log groups, and of log groups processed concurrently. |
 | `--retention-multiplier <NUM>` | | `2.0` | Multiplier applied to the log group's retention period to determine the cutoff. |
 | `--batch-size <NUM>` | | `50` | Log groups requested per AWS page (clamped to 1-50, the API limit). |
 | `--include-pattern <REGEX>` | | | Only process log groups whose name matches this regex. |

@@ -24,9 +24,11 @@ const MAX_DESCRIBE_PAGE_SIZE: usize = 50;
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Bounds three kinds of parallelism in a run: the global cap on in-flight
-    /// log stream deletions (the binding constraint, enforced by a semaphore),
-    /// the number of streams examined concurrently within each log group, and
-    /// the number of log group batches processed concurrently.
+    /// log stream deletions (enforced by a semaphore), the global cap on log
+    /// groups processed concurrently, and the number of streams examined
+    /// concurrently within each log group. `DescribeLogStreams` is rate limited
+    /// per account and each group has at most one such call in flight, so the
+    /// group cap also bounds those calls.
     pub concurrency_limit: usize,
     pub progress_threshold: usize,
     pub progress_interval: usize,
@@ -117,18 +119,12 @@ fn should_process_log_group(group: &LogGroup, config: &Config) -> bool {
     !exclude_match
 }
 
-/// Attributes a panicked batch task to every log group it never got to, rather
-/// than to a single group. Returns the number of groups charged.
-fn record_batch_failure(failed_groups: &AtomicUsize, unprocessed_groups: &AtomicUsize) -> usize {
-    let unprocessed = unprocessed_groups.load(Ordering::Relaxed);
-    failed_groups.fetch_add(unprocessed, Ordering::Relaxed);
-    unprocessed
-}
-
-fn join_batch(ctx: &GcContext, result: Result<(), JoinError>, unprocessed_groups: &AtomicUsize) {
+/// Charges a log group whose task panicked as a failure. A task that ran to
+/// completion has already recorded its own outcome.
+fn join_group(ctx: &GcContext, log_group_name: &str, result: Result<(), JoinError>) {
     if let Err(e) = result {
-        let unprocessed = record_batch_failure(&ctx.failed_groups, unprocessed_groups);
-        warn!("Batch processing task failed with {unprocessed} log group(s) unprocessed: {e}");
+        ctx.failed_groups.fetch_add(1, Ordering::Relaxed);
+        warn!("Task for log group {log_group_name} failed: {e}");
     }
 }
 
@@ -223,7 +219,7 @@ fn keep_from_date(
         .ok_or_else(|| anyhow!("Cutoff date is out of range for {retention_days} days"))
 }
 
-async fn gc_log_group(ctx: Arc<GcContext>, log_group: LogGroup) -> Result<()> {
+async fn gc_log_group(ctx: &GcContext, log_group: LogGroup) -> Result<()> {
     let log_group_name = log_group
         .log_group_name()
         .ok_or_else(|| anyhow!("Log group is missing a name"))?
@@ -279,7 +275,7 @@ async fn gc_log_group(ctx: Arc<GcContext>, log_group: LogGroup) -> Result<()> {
             .fetch_add(page_stream_ct, Ordering::Relaxed);
 
         let results: Vec<_> = stream::iter(log_streams)
-            .map(|log_stream| gc_log_stream(&ctx, &keep_from_date, &log_group_name, log_stream))
+            .map(|log_stream| gc_log_stream(ctx, &keep_from_date, &log_group_name, log_stream))
             .buffer_unordered(ctx.config.concurrency_limit)
             .collect()
             .await;
@@ -317,22 +313,36 @@ async fn gc_log_group(ctx: Arc<GcContext>, log_group: LogGroup) -> Result<()> {
     Ok(())
 }
 
-pub async fn gc_log_streams(
-    region: Option<String>,
-    mut config: Config,
-    dry_run: bool,
-) -> Result<()> {
+/// Cleans one log group, recording a failure rather than returning it so that
+/// the other groups carry on.
+async fn process_log_group(ctx: Arc<GcContext>, log_group: LogGroup) {
+    let log_group_name = log_group.log_group_name().unwrap_or("unknown").to_string();
+    let group_num = ctx.processed_groups.fetch_add(1, Ordering::Relaxed) + 1;
+
+    debug!("Processing log group {log_group_name} (group #{group_num})");
+
+    if let Err(e) = gc_log_group(&ctx, log_group).await {
+        ctx.failed_groups.fetch_add(1, Ordering::Relaxed);
+        warn!("Failed to process log group {log_group_name}: {e:#}");
+    }
+}
+
+pub async fn gc_log_streams(region: Option<String>, config: Config, dry_run: bool) -> Result<()> {
     let aws_config =
         jluszcz_rust_utils::aws::config_with_max_attempts(region, RETRY_MAX_ATTEMPTS).await;
 
-    // Clamp once so every use of a limit (semaphore, buffer_unordered, batch cap,
+    gc_with_client(Client::new(&aws_config), config, dry_run).await
+}
+
+async fn gc_with_client(client: Client, mut config: Config, dry_run: bool) -> Result<()> {
+    // Clamp once so every use of a limit (semaphore, buffer_unordered, group cap,
     // progress modulus) agrees and stays in range.
     config.normalize();
     let concurrency_limit = config.concurrency_limit;
     let page_limit = config.batch_size as i32;
 
     let ctx = Arc::new(GcContext {
-        client: Client::new(&aws_config),
+        client,
         dry_run,
         delete_semaphore: Semaphore::new(concurrency_limit),
         processed_streams: AtomicUsize::new(0),
@@ -343,7 +353,7 @@ pub async fn gc_log_streams(
         config,
     });
 
-    let mut batches = FuturesUnordered::new();
+    let mut group_tasks = FuturesUnordered::new();
     let mut total_log_groups: usize = 0;
     let mut page_count: usize = 0;
 
@@ -358,64 +368,42 @@ pub async fn gc_log_streams(
         let output = page.context("Failed to describe log groups")?;
         page_count += 1;
 
-        let mut batch = output.log_groups.unwrap_or_default();
-        let before_filter = batch.len();
-        batch.retain(|g| should_process_log_group(g, &ctx.config));
-        let filtered_out = before_filter - batch.len();
+        let mut log_groups = output.log_groups.unwrap_or_default();
+        let before_filter = log_groups.len();
+        log_groups.retain(|g| should_process_log_group(g, &ctx.config));
+        let filtered_out = before_filter - log_groups.len();
 
         debug!(
             "Described log groups page {page_count}: {} kept, {filtered_out} filtered",
-            batch.len()
+            log_groups.len()
         );
 
-        if batch.is_empty() {
-            continue;
-        }
-        total_log_groups += batch.len();
+        total_log_groups += log_groups.len();
 
-        // Counts the groups this batch has not finished yet, so a panicked task
-        // can be charged for exactly the groups it never processed.
-        let unprocessed_groups = Arc::new(AtomicUsize::new(batch.len()));
+        for log_group in log_groups {
+            let log_group_name = log_group.log_group_name().unwrap_or("unknown").to_string();
+            let handle = tokio::spawn(process_log_group(Arc::clone(&ctx), log_group));
+            group_tasks.push(async move { (log_group_name, handle.await) });
 
-        let handle = tokio::spawn({
-            let ctx = Arc::clone(&ctx);
-            let unprocessed_groups = Arc::clone(&unprocessed_groups);
-
-            async move {
-                for log_group in batch {
-                    let log_group_name =
-                        log_group.log_group_name().unwrap_or("unknown").to_string();
-                    let group_num = ctx.processed_groups.fetch_add(1, Ordering::Relaxed) + 1;
-
-                    debug!("Processing log group {log_group_name} (group #{group_num})");
-
-                    if let Err(e) = gc_log_group(Arc::clone(&ctx), log_group).await {
-                        ctx.failed_groups.fetch_add(1, Ordering::Relaxed);
-                        warn!("Failed to process log group {log_group_name}: {e:#}");
-                    }
-
-                    unprocessed_groups.fetch_sub(1, Ordering::Relaxed);
-                }
+            // Waiting here, rather than on a semaphore inside the task, also
+            // stops later pages from being fetched and queued up in memory.
+            if group_tasks.len() >= concurrency_limit
+                && let Some((log_group_name, result)) = group_tasks.next().await
+            {
+                join_group(&ctx, &log_group_name, result);
             }
-        });
-        batches.push(async move { (handle.await, unprocessed_groups) });
-
-        if batches.len() >= concurrency_limit
-            && let Some((result, unprocessed_groups)) = batches.next().await
-        {
-            join_batch(&ctx, result, &unprocessed_groups);
         }
     }
 
     info!("Found {total_log_groups} log group(s) after filtering");
 
     debug!(
-        "Waiting for {} batch processing tasks to complete",
-        batches.len()
+        "Waiting for {} log group task(s) to complete",
+        group_tasks.len()
     );
 
-    while let Some((result, unprocessed_groups)) = batches.next().await {
-        join_batch(&ctx, result, &unprocessed_groups);
+    while let Some((log_group_name, result)) = group_tasks.next().await {
+        join_group(&ctx, &log_group_name, result);
     }
 
     let total_processed = ctx.processed_streams.load(Ordering::Relaxed);
@@ -448,6 +436,13 @@ pub async fn gc_log_streams(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_sdk_cloudwatchlogs::config::http::{HttpRequest, HttpResponse};
+    use aws_sdk_cloudwatchlogs::config::retry::RetryConfig;
+    use aws_sdk_cloudwatchlogs::config::{BehaviorVersion, Credentials, Region};
+    use aws_smithy_runtime_api::client::http::{
+        HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
+    };
+    use serde_json::{Value, json};
 
     fn make_log_group(name: &str, retention: Option<i32>) -> LogGroup {
         let mut builder = LogGroup::builder().log_group_name(name);
@@ -542,15 +537,6 @@ mod tests {
     fn parse_timestamp_preserves_millis() {
         let dt = parse_timestamp(1_704_067_200_123).unwrap();
         assert_eq!(dt.timestamp_subsec_millis(), 123);
-    }
-
-    #[test]
-    fn a_failed_batch_counts_every_group_it_did_not_process() {
-        let failed_groups = AtomicUsize::new(1);
-        let unprocessed = AtomicUsize::new(3);
-
-        assert_eq!(record_batch_failure(&failed_groups, &unprocessed), 3);
-        assert_eq!(failed_groups.load(Ordering::Relaxed), 4);
     }
 
     fn date(s: &str) -> NaiveDate {
@@ -719,5 +705,177 @@ mod tests {
             ..Config::default()
         };
         assert!(!should_process_log_group(&group, &config));
+    }
+
+    /// Number of calls in flight, and the most there have ever been at once.
+    #[derive(Debug, Default)]
+    struct InFlight {
+        current: AtomicUsize,
+        peak: AtomicUsize,
+        total: AtomicUsize,
+    }
+
+    impl InFlight {
+        async fn track(&self) {
+            self.total.fetch_add(1, Ordering::SeqCst);
+            let current = self.current.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(current, Ordering::SeqCst);
+            // Holds the call open long enough for every task that is allowed to
+            // run on the single-threaded test runtime to start a call of its own.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            self.current.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::SeqCst)
+        }
+
+        fn total(&self) -> usize {
+            self.total.load(Ordering::SeqCst)
+        }
+    }
+
+    /// An in-memory CloudWatch Logs. Describing the streams of a group whose
+    /// name contains "denied" fails, and of one containing "panic" panics.
+    #[derive(Debug, Clone, Default)]
+    struct FakeLogs {
+        group_pages: Arc<Vec<Vec<String>>>,
+        expired_streams_per_group: usize,
+        stream_describes: Arc<InFlight>,
+        deletes: Arc<InFlight>,
+    }
+
+    impl FakeLogs {
+        fn new(group_pages: &[&[&str]], expired_streams_per_group: usize) -> Self {
+            let group_pages = group_pages
+                .iter()
+                .map(|page| page.iter().map(|name| name.to_string()).collect())
+                .collect();
+            Self {
+                group_pages: Arc::new(group_pages),
+                expired_streams_per_group,
+                ..Self::default()
+            }
+        }
+
+        fn client(&self) -> Client {
+            let connector = SharedHttpConnector::new(self.clone());
+            Client::from_conf(
+                aws_sdk_cloudwatchlogs::Config::builder()
+                    .behavior_version(BehaviorVersion::latest())
+                    .region(Region::new("us-east-1"))
+                    .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+                    .retry_config(RetryConfig::disabled())
+                    .http_client(http_client_fn(move |_, _| connector.clone()))
+                    .build(),
+            )
+        }
+
+        async fn gc(&self, concurrency_limit: usize) -> Result<()> {
+            let config = Config {
+                concurrency_limit,
+                ..Config::default()
+            };
+            gc_with_client(self.client(), config, false).await
+        }
+
+        async fn respond(&self, operation: &str, input: Value) -> (u16, Value) {
+            match operation {
+                "Logs_20140328.DescribeLogGroups" => {
+                    let page: usize = input["nextToken"]
+                        .as_str()
+                        .map_or(0, |token| token.parse().unwrap());
+                    let groups: Vec<_> = self.group_pages[page]
+                        .iter()
+                        .map(|name| json!({"logGroupName": name, "retentionInDays": 7}))
+                        .collect();
+                    let mut output = json!({"logGroups": groups});
+                    if page + 1 < self.group_pages.len() {
+                        output["nextToken"] = json!((page + 1).to_string());
+                    }
+                    (200, output)
+                }
+                "Logs_20140328.DescribeLogStreams" => {
+                    self.stream_describes.track().await;
+                    let group = input["logGroupName"].as_str().unwrap();
+                    assert!(!group.contains("panic"), "simulated panic in {group}");
+                    if group.contains("denied") {
+                        return (400, json!({"__type": "AccessDeniedException"}));
+                    }
+                    let streams: Vec<_> = (0..self.expired_streams_per_group)
+                        .map(
+                            |i| json!({"logStreamName": i.to_string(), "creationTime": CREATED_MS}),
+                        )
+                        .collect();
+                    (200, json!({"logStreams": streams}))
+                }
+                "Logs_20140328.DeleteLogStream" => {
+                    self.deletes.track().await;
+                    (200, json!({}))
+                }
+                other => panic!("unexpected operation: {other}"),
+            }
+        }
+    }
+
+    impl HttpConnector for FakeLogs {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let fake = self.clone();
+            HttpConnectorFuture::new(async move {
+                let operation = request.headers().get("x-amz-target").unwrap();
+                let input = serde_json::from_slice(request.body().bytes().unwrap()).unwrap();
+                let (status, output) = fake.respond(operation, input).await;
+                Ok(HttpResponse::new(
+                    status.try_into().unwrap(),
+                    output.to_string().into(),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn groups_within_a_page_run_concurrently_up_to_the_limit() {
+        let fake = FakeLogs::new(&[&["a", "b", "c", "d", "e"]], 0);
+
+        fake.gc(3).await.unwrap();
+
+        assert_eq!(fake.stream_describes.total(), 5);
+        assert_eq!(fake.stream_describes.peak(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_group_limit_is_shared_by_all_pages() {
+        let fake = FakeLogs::new(&[&["a", "b", "c"], &["d", "e", "f"], &["g", "h", "i"]], 0);
+
+        fake.gc(4).await.unwrap();
+
+        assert_eq!(fake.stream_describes.total(), 9);
+        assert_eq!(fake.stream_describes.peak(), 4);
+    }
+
+    #[tokio::test]
+    async fn the_delete_limit_is_shared_by_all_groups() {
+        let fake = FakeLogs::new(&[&["a", "b", "c", "d"]], 5);
+
+        fake.gc(3).await.unwrap();
+
+        assert_eq!(fake.deletes.total(), 20);
+        assert_eq!(fake.deletes.peak(), 3);
+    }
+
+    #[tokio::test]
+    async fn failed_and_panicked_groups_count_once_and_stop_no_others() {
+        let fake = FakeLogs::new(&[&["a", "panic", "b", "denied", "c"], &["d"]], 1);
+
+        let error = fake.gc(2).await.unwrap_err().to_string();
+
+        assert!(
+            error.starts_with("Failed to process 2 log group(s)"),
+            "{error}"
+        );
+        assert_eq!(fake.stream_describes.total(), 6);
+        assert_eq!(fake.deletes.total(), 4);
     }
 }
