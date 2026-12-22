@@ -1475,6 +1475,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aws-sdk-cloudwatchlogs",
+ "aws-smithy-runtime-api",
  "chrono",
  "clap",
  "futures",

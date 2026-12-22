@@ -47,7 +47,8 @@ struct Args {
     #[arg(short = 'r', long, env = "AWS_REGION")]
     region: String,
 
-    /// Maximum number of concurrent log stream deletions across all log groups.
+    /// Maximum number of concurrent log stream deletions across all log groups, and of log groups
+    /// processed concurrently.
     #[arg(
         short = 'c',
         long,

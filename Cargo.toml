@@ -21,6 +21,10 @@ regex = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 
+[dev-dependencies]
+# The SDK doesn't re-export the HTTP connector trait that a fake transport has to implement.
+aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x"] }
+
 [[bin]]
 name = "log-stream-gc"
 path = "src/main.rs"
